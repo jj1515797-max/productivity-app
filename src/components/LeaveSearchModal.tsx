@@ -6,6 +6,7 @@ import { db } from '../firebase';
 import type { AttendanceRecord, AttendanceStatus, Member } from '../types';
 import { LEAVE_DAY_WEIGHT } from '../types';
 import { getStatuses } from '../lib/attendance';
+import { buildLeaveWorkbook } from '../lib/leaveExport';
 
 const KINDS: AttendanceStatus[] = ['연차', '반차', '반반차', '결혼반차', '생일반차', '병가', '경조사', '휴무'];
 const COLOR: Partial<Record<AttendanceStatus, string>> = {
@@ -31,7 +32,7 @@ function datesOf(range: string): string[] {
 }
 
 interface Row {
-  id: string; name: string; dept: string;
+  id: string; name: string; dept: string; note: string;
   count: Partial<Record<AttendanceStatus, number>>;
   days: number;                                   // 연차 환산 일수 (휴무 제외)
   list: { date: string; statuses: AttendanceStatus[] }[];
@@ -64,14 +65,16 @@ export default function LeaveSearchModal({ members, onClose }: { members: Member
     return () => { cancel = true; };
   }, [range]);
 
-  const rows = useMemo(() => {
+  /** 검색어와 상관없는 전체 행 — 엑셀은 이걸로 만든다 */
+  const allRows = useMemo(() => {
     const byId = new Map<string, Row>();
     const memberById = new Map(members.map((m) => [m.id, m]));
     const ensure = (id: string, name: string) => {
       let r = byId.get(id);
       if (!r) {
         const m = memberById.get(id);
-        r = { id, name: m?.name || name || '(이름 없음)', dept: m?.dept || '', count: {}, days: 0, list: [] };
+        const note = !m ? '현재 명단 없음' : m.active === false ? '비활성' : m.leaveFrom ? `휴직 ${m.leaveFrom}~${m.leaveTo || ''}` : '';
+        r = { id, name: m?.name || name || '(이름 없음)', dept: m?.dept || '', note, count: {}, days: 0, list: [] };
         byId.set(id, r);
       }
       return r;
@@ -84,12 +87,31 @@ export default function LeaveSearchModal({ members, onClose }: { members: Member
       st.forEach((s) => { row.count[s] = (row.count[s] || 0) + 1; if (s !== '휴무') row.days += LEAVE_DAY_WEIGHT[s] || 0; });
       row.list.push({ date, statuses: st });
     });
+    return [...byId.values()].map((r) => ({ ...r, list: r.list.sort((a, b) => a.date.localeCompare(b.date)) }));
+  }, [recs, members]);
+
+  const [exporting, setExporting] = useState(false);
+  const exportExcel = async () => {
+    setExporting(true);
+    try {
+      const months = [...new Set(datesOf(range).map((d) => d.slice(0, 7)))];
+      const wb = buildLeaveWorkbook(allRows, months);
+      const buf = await wb.xlsx.writeBuffer();
+      const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = `연차사용현황_${range}.xlsx`; a.click();
+      URL.revokeObjectURL(url);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const rows = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return [...byId.values()]
+    return allRows
       .filter((r) => !needle || r.name.toLowerCase().includes(needle) || r.dept.toLowerCase().includes(needle))
-      .map((r) => ({ ...r, list: r.list.sort((a, b) => a.date.localeCompare(b.date)) }))
       .sort((a, b) => b.days - a.days || a.name.localeCompare(b.name));
-  }, [recs, members, q]);
+  }, [allRows, q]);
 
   const dow = (d: string) => '일월화수목금토'[new Date(d + 'T00:00:00').getDay()];
 
@@ -112,6 +134,11 @@ export default function LeaveSearchModal({ members, onClose }: { members: Member
           <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="이름 또는 부서"
             className="border rounded px-3 py-1.5 text-sm w-48" />
           {loading && <span className="text-xs text-gray-500">불러오는 중…</span>}
+          <button onClick={exportExcel} disabled={loading || exporting}
+            title={mode === 'year' ? '요약 시트 + 1월부터 달마다 한 시트 (사람 × 날짜)' : '요약 시트 + 이 달 시트 (사람 × 날짜)'}
+            className="px-3 py-1.5 rounded bg-emerald-600 text-white text-sm font-bold hover:bg-emerald-700 disabled:opacity-40">
+            {exporting ? '만드는 중…' : '📥 엑셀'}
+          </button>
           <button onClick={onClose} className="ml-auto text-gray-400 hover:text-gray-700 text-xl">✕</button>
         </div>
         <div className="px-5 py-2 text-[11px] text-gray-500 border-b bg-slate-50">
